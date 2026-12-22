@@ -8,14 +8,24 @@ import pytest
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import AnonymousUser
 from strawberry.channels import GraphQLWSConsumer
 
-from soroscan.ingest.models import ContractEvent, TrackedContract
+from soroscan.ingest.models import ContractEvent, Notification, TrackedContract
 from soroscan.ingest.schema import schema
 from soroscan.subscription_middleware import SubscriptionRateLimitMiddleware
 
 User = get_user_model()
 GRAPHQL_WS_SUBPROTOCOLS = ["graphql-transport-ws"]
+
+
+def with_scope_user(application, user):
+    async def wrapped(scope, receive, send):
+        scoped = dict(scope)
+        scoped["user"] = user
+        await application(scoped, receive, send)
+
+    return wrapped
 
 
 @pytest.mark.django_db(transaction=True)
@@ -112,6 +122,214 @@ class TestGraphQLSubscriptions:
             assert event_data["eventType"] == event.event_type
             assert event_data["ledger"] == event.ledger
 
+        finally:
+            await communicator.disconnect()
+
+    async def test_notification_subscription_delivers_only_for_authenticated_user(self):
+        user = await self._create_user()
+        other_user = await self._create_user()
+        notification = await self._create_notification(user)
+        other_notification = await self._create_notification(other_user)
+
+        application = with_scope_user(
+            GraphQLWSConsumer.as_asgi(schema=schema),
+            user,
+        )
+        communicator = WebsocketCommunicator(
+            application,
+            "/graphql/",
+            subprotocols=GRAPHQL_WS_SUBPROTOCOLS,
+        )
+        connected, _ = await communicator.connect()
+        assert connected
+
+        try:
+            await communicator.send_json_to({"type": "connection_init"})
+            assert (await communicator.receive_json_from(timeout=5))["type"] == "connection_ack"
+            await communicator.send_json_to(
+                {
+                    "id": "notifications",
+                    "type": "subscribe",
+                    "payload": {
+                        "query": """
+                            subscription {
+                                notifications {
+                                    id
+                                    title
+                                    message
+                                    notificationType
+                                }
+                            }
+                        """,
+                    },
+                }
+            )
+            await self._wait_for_subscription_registration()
+
+            channel_layer = get_channel_layer()
+            await channel_layer.group_send(
+                f"notifications_{other_user.pk}",
+                {
+                    "type": "notification.push",
+                    "notification_id": other_notification.id,
+                },
+            )
+
+            await channel_layer.group_send(
+                f"notifications_{user.pk}",
+                {"type": "notification.push", "notification_id": notification.id},
+            )
+            response = await communicator.receive_json_from(timeout=5)
+            assert response["type"] == "next"
+            assert response["payload"]["data"]["notifications"]["id"] == notification.id
+            assert response["payload"]["data"]["notifications"]["title"] == notification.title
+        finally:
+            await communicator.disconnect()
+
+    async def test_notification_subscription_missing_record_continues(self):
+        user = await self._create_user()
+        valid_notification = await self._create_notification(user)
+        application = with_scope_user(
+            GraphQLWSConsumer.as_asgi(schema=schema),
+            user,
+        )
+        communicator = WebsocketCommunicator(
+            application,
+            "/graphql/",
+            subprotocols=GRAPHQL_WS_SUBPROTOCOLS,
+        )
+        connected, _ = await communicator.connect()
+        assert connected
+
+        try:
+            await communicator.send_json_to({"type": "connection_init"})
+            await communicator.receive_json_from(timeout=5)
+            await communicator.send_json_to(
+                {
+                    "id": "notifications",
+                    "type": "subscribe",
+                    "payload": {
+                        "query": "subscription { notifications { id title } }",
+                    },
+                }
+            )
+            await self._wait_for_subscription_registration()
+
+            channel_layer = get_channel_layer()
+            await channel_layer.group_send(
+                f"notifications_{user.pk}",
+                {"type": "notification.push", "notification_id": 999999999},
+            )
+            await self._wait_for_subscription_registration()
+
+            await channel_layer.group_send(
+                f"notifications_{user.pk}",
+                {
+                    "type": "notification.push",
+                    "notification_id": valid_notification.id,
+                },
+            )
+            response = await communicator.receive_json_from(timeout=5)
+            assert response["type"] == "next"
+            assert response["payload"]["data"]["notifications"]["id"] == valid_notification.id
+        finally:
+            await communicator.disconnect()
+
+    async def test_notification_subscription_rejects_anonymous_user(self):
+        application = with_scope_user(
+            GraphQLWSConsumer.as_asgi(schema=schema),
+            AnonymousUser(),
+        )
+        communicator = WebsocketCommunicator(
+            application,
+            "/graphql/",
+            subprotocols=GRAPHQL_WS_SUBPROTOCOLS,
+        )
+        connected, _ = await communicator.connect()
+        assert connected
+
+        try:
+            await communicator.send_json_to({"type": "connection_init"})
+            await communicator.receive_json_from(timeout=5)
+            await communicator.send_json_to(
+                {
+                    "id": "anonymous-notifications",
+                    "type": "subscribe",
+                    "payload": {
+                        "query": "subscription { notifications { id title } }",
+                    },
+                }
+            )
+            response = await communicator.receive_json_from(timeout=5)
+            assert response["type"] in {"complete", "error"}
+            if response["type"] == "next":
+                pytest.fail("Unauthenticated subscriber received a notification")
+        finally:
+            await communicator.disconnect()
+
+    async def test_event_subscription_skips_missing_event_and_continues(self):
+        user = await self._create_user()
+        contract = await self._create_contract(user)
+        first_event = await self._create_event(contract, event_type="transfer", ledger=2001)
+        later_event = await self._create_event(contract, event_type="mint", ledger=2002)
+        application = GraphQLWSConsumer.as_asgi(schema=schema)
+        communicator = WebsocketCommunicator(
+            application,
+            "/graphql/",
+            subprotocols=GRAPHQL_WS_SUBPROTOCOLS,
+        )
+        connected, _ = await communicator.connect()
+        assert connected
+
+        try:
+            await communicator.send_json_to({"type": "connection_init"})
+            await communicator.receive_json_from(timeout=5)
+            await communicator.send_json_to(
+                {
+                    "id": "events",
+                    "type": "subscribe",
+                    "payload": {
+                        "query": (
+                            "subscription { contractEvents(contractId: "
+                            f'"{contract.contract_id}"'
+                            ") { id eventType ledger } }"
+                        ),
+                    },
+                }
+            )
+            await self._wait_for_subscription_registration()
+
+            channel_layer = get_channel_layer()
+            await channel_layer.group_send(
+                f"events_{contract.contract_id}",
+                {
+                    "type": "contract_event",
+                    "data": {
+                        "contract_id": contract.contract_id,
+                        "ledger": 999999,
+                        "event_index": 0,
+                    },
+                },
+            )
+            await self._wait_for_subscription_registration()
+
+            for event in (first_event, later_event):
+                await channel_layer.group_send(
+                    f"events_{contract.contract_id}",
+                    {
+                        "type": "contract_event",
+                        "data": {
+                            "contract_id": contract.contract_id,
+                            "ledger": event.ledger,
+                            "event_index": event.event_index,
+                        },
+                    },
+                )
+                response = await communicator.receive_json_from(timeout=5)
+                assert response["type"] == "next"
+                event_data = response["payload"]["data"]["contractEvents"]
+                assert event_data["eventType"] == event.event_type
+                assert event_data["ledger"] == event.ledger
         finally:
             await communicator.disconnect()
 
@@ -323,6 +541,27 @@ class TestGraphQLSubscriptions:
             await communicator.disconnect()
 
     # Helper methods
+    @staticmethod
+    async def _wait_for_subscription_registration():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    @staticmethod
+    async def _create_notification(user):
+        from channels.db import database_sync_to_async
+
+        @database_sync_to_async
+        def create():
+            return Notification.objects.create(
+                user=user,
+                notification_type=Notification.NotificationType.SYSTEM,
+                title="Subscription test",
+                message="A notification for the subscription stream",
+                link="/dashboard",
+            )
+
+        return await create()
+
     @staticmethod
     async def _create_user():
         """Create a test user asynchronously."""

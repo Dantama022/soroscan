@@ -7,6 +7,7 @@ import { Providers } from "./providers"
 import { SkipToContent } from "@/components/ui/SkipToContent"
 import { locales, defaultLocale } from "@/lib/locales"
 import { WebVitalsReporter } from "@/components/WebVitalsReporter"
+import { CANONICAL_SITE_URL } from "@/lib/seo"
 
 const inter = Inter({
   variable: "--font-inter",
@@ -20,7 +21,7 @@ const jetbrainsMono = JetBrains_Mono({
   display: "swap",
 })
 
-const BASE_URL = "https://soroscan.io"
+const BASE_URL = CANONICAL_SITE_URL
 
 export const viewport = {
   width: "device-width",
